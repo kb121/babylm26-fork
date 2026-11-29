@@ -6,6 +6,9 @@ import numpy as np
 import os
 import random
 import shutil
+import signal
+import sys
+import time
 from torch.utils.data import DataLoader
 from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM, Qwen3Config
 from transformers.models.deberta_v2.tokenization_deberta_v2 import DebertaV2Tokenizer
@@ -21,6 +24,23 @@ except ImportError:
     wandb = None
 
 from optimizer import build_optimizer, build_scheduler
+
+
+# [repro patch] flex_attention under autocast: Qwen3's q_norm/k_norm (RMSNorm with fp32 weight) return fp32 q/k
+# while v_proj returns bf16, and flex_attention (unlike sdpa, which autocast casts) requires equal dtypes.
+# transformers' flash-attention path casts q/k/v to the autocast dtype; do the same for flex.
+from transformers import AttentionInterface
+from transformers.integrations.flex_attention import flex_attention_forward as _hf_flex_forward
+
+
+def _flex_attention_autocast(module, query, key, value, attention_mask, **kwargs):
+    if torch.is_autocast_enabled(query.device.type):
+        dt = torch.get_autocast_dtype(query.device.type)
+        query, key, value = query.to(dt), key.to(dt), value.to(dt)
+    return _hf_flex_forward(module, query, key, value, attention_mask, **kwargs)
+
+
+AttentionInterface.register("flex_attention", _flex_attention_autocast)
 
 
 def parse_lr(value):
@@ -62,6 +82,23 @@ parser.add_argument('--wandb', action='store_true', help='Use wandb for logging'
 parser.add_argument('--resume', nargs='?', const='auto', default=None,
     help='Resume training from a checkpoint directory. If set without a value, uses the latest checkpoint under --output_path.',
 )
+# [repro patch] attention backend (paper: flash_attention_3) + collator padding + periodic ckpts
+parser.add_argument('--attn_implementation', type=str, default='flash_attention_3',
+    help='[repro patch] HF attn_implementation, e.g. flash_attention_3 (paper), flex_attention, sdpa',
+)
+parser.add_argument('--pad_to_multiple_of', type=int, default=None,
+    help='[repro patch] pad the flattened padding-free batch to a multiple of N (fixed shapes for flex/compile)',
+)
+parser.add_argument('--ff_scheduler_on_resume', action='store_true',
+    help='[repro patch] when resuming from a checkpoint without scheduler.pt, fast-forward the LR schedule to global_step',
+)
+parser.add_argument('--periodic_save_steps', type=int, default=0,
+    help='[repro patch] also save a rolling resume checkpoint every N steps when --save_babylm_checkpoints is set',
+)
+parser.add_argument('--babylm_checkpoint_subset', type=str, default=None,
+    help='[repro patch] comma-separated BabyLM snapshot names to keep, e.g. "100M,200M,...,1000M" '
+         '(or chck_100M,...); others are not saved. Default: all 28',
+)
 parser.add_argument('--flop_estimate', action='store_true',
     help='Estimate total training FLOPs from one forward-backward pass times total optimizer steps, then exit',
 )
@@ -93,7 +130,7 @@ def build_model(args):
         max_position_embeddings=args.max_seq_len,
         rms_norm_eps=1e-6,
         sliding_window=args.attn_len,
-        attn_implementation='flash_attention_3',
+        attn_implementation=args.attn_implementation,
     )
     model = Qwen3ForCausalLM(config)
     return model
@@ -103,6 +140,7 @@ def eval_loop(model, tokenizer, dataset, args):
         pad_token_id=tokenizer.pad_token_id,
         completion_only_loss=False,
         padding_free=True,
+        pad_to_multiple_of=args.pad_to_multiple_of,
     )
     dataloader = DataLoader(
         dataset,
@@ -122,7 +160,7 @@ def eval_loop(model, tokenizer, dataset, args):
         for batch in dataloader:
             batch = {k: v.to(device=model.device, non_blocking=True) for k, v in batch.items()}
             with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                outputs = model(**batch)
+                outputs = model(**batch, use_cache=False)  # [repro patch] see PATCHES.md
 
             labels = batch["labels"]
             shift_logits = outputs.logits[..., :-1, :]
@@ -157,7 +195,7 @@ def _measure_fwd_bwd_flops(model, batch, args):
 
     def _run_fwd_bwd():
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-            outputs = model(**batch)
+            outputs = model(**batch, use_cache=False)  # [repro patch] see PATCHES.md
             loss = outputs.loss
         (loss / args.grad_acc).backward()
 
@@ -183,6 +221,7 @@ def estimate_training_flops(model, tokenizer, dataset, args):
         pad_token_id=tokenizer.pad_token_id,
         completion_only_loss=False,
         padding_free=True,
+        pad_to_multiple_of=args.pad_to_multiple_of,
     )
     dataloader = DataLoader(
         dataset["train"],
@@ -403,7 +442,7 @@ def train_loop(
 ):
     batch = {k: v.to(device=model.device, non_blocking=True) for k, v in batch.items()}
     with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-        outputs = model(**batch)
+        outputs = model(**batch, use_cache=False)  # [repro patch] see PATCHES.md
         loss = outputs.loss
     (loss / args.grad_acc).backward()
 
@@ -439,7 +478,18 @@ def train_loop(
 
     if global_step % args.log_steps == 0:
         avg = train_globals["loss_accum"] / max(train_globals["loss_accum_count"], 1)
-        print(f"Step {global_step}/{train_globals['total_steps']} loss: {avg:.4f}")
+        # [repro patch] add lr / grad_norm / throughput to the log line
+        now = time.time()
+        dt = now - train_globals.get("t_last", now)
+        train_globals["t_last"] = now
+        sps = args.log_steps / dt if dt > 0 else float("nan")
+        print(
+            f"Step {global_step}/{train_globals['total_steps']} loss: {avg:.4f} "
+            f"lr: {optimizer.param_groups[0]['lr']:.3e} grad_norm: {float(grad_norm):.3f} "
+            f"steps/s: {sps:.3f} elapsed_h: {(now - train_globals['t_start']) / 3600:.3f} "
+            f"lr_real: {optimizer.optimizers[0].param_groups[0]['lr']:.3e}",  # lr AdamW really uses
+            flush=True,
+        )
         if train_globals["wandb_enabled"]:
             wandb.log(
                 {
@@ -471,11 +521,28 @@ def train_loop(
                     args.output_path,
                     global_step,
                     train_globals,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
+                    # [repro patch] BabyLM checkpoints are eval snapshots; with rolling resume
+                    # checkpoints enabled they are saved model-only (saves ~470 MB each)
+                    optimizer=None if args.periodic_save_steps > 0 else optimizer,
+                    scheduler=None if args.periodic_save_steps > 0 else scheduler,
                     checkpoint_name=babylm_steps[global_step],
                     keep_previous=True,
                 )
+            if args.periodic_save_steps > 0 and global_step % args.periodic_save_steps == 0:
+                # [repro patch] rolling resume checkpoint (previous rolling one is deleted)
+                save_checkpoint(
+                    model, tokenizer, args.output_path, global_step, train_globals,
+                    optimizer=optimizer, scheduler=scheduler,
+                )
+            if train_globals.get("stop_requested"):
+                # [repro patch] time limit near: save resume checkpoint and exit(3) so sbatch can requeue
+                save_checkpoint(
+                    model, tokenizer, args.output_path, global_step, train_globals,
+                    optimizer=optimizer, scheduler=scheduler,
+                )
+                print(f"Stop requested (SIGUSR1): saved step {global_step}, exiting with code 3", flush=True)
+                train_globals["pbar"].close()
+                sys.exit(3)
         elif global_step % args.save_steps == 0:
             save_checkpoint(
                 model,
@@ -497,13 +564,14 @@ def train_model(model, tokenizer, dataset, args):
     ckpt_dir, ckpt_state = _load_checkpoint_state(args.resume, args.output_path)
     if ckpt_dir is not None:
         print(f"Resuming from checkpoint: {ckpt_dir}")
-        model = Qwen3ForCausalLM.from_pretrained(ckpt_dir, attn_implementation="flash_attention_3")
+        model = Qwen3ForCausalLM.from_pretrained(ckpt_dir, attn_implementation=args.attn_implementation)
 
     train_dataset = dataset["train"]
     collator = DataCollatorForLanguageModeling(
         pad_token_id=tokenizer.pad_token_id,
         completion_only_loss=False,
         padding_free=True,
+        pad_to_multiple_of=args.pad_to_multiple_of,
     )
     def make_dataloader(epoch: int):
         # Deterministic shuffle per epoch for resumability.
@@ -548,6 +616,14 @@ def train_model(model, tokenizer, dataset, args):
     babylm_checkpoint_steps = {}
     if args.save_babylm_checkpoints:
         babylm_checkpoint_steps = build_babylm_checkpoint_schedule(total_steps)
+        if args.babylm_checkpoint_subset:
+            # [repro patch] only save the listed snapshots (disk quota); schedule steps themselves are unchanged
+            keep = {s.strip() if s.strip().startswith("chck_") else f"chck_{s.strip()}"
+                    for s in args.babylm_checkpoint_subset.split(",") if s.strip()}
+            unknown = keep - set(babylm_checkpoint_steps.values())
+            if unknown:
+                raise ValueError(f"--babylm_checkpoint_subset: unknown snapshot names {sorted(unknown)}")
+            babylm_checkpoint_steps = {st: n for st, n in babylm_checkpoint_steps.items() if n in keep}
         print(
             "BabyLM checkpoints: "
             + ", ".join(
@@ -570,7 +646,15 @@ def train_model(model, tokenizer, dataset, args):
         "last_checkpoint_dir": None,
         "babylm_checkpoint_steps": babylm_checkpoint_steps,
         "saved_checkpoints": set(),
+        "t_start": time.time(),
+        "t_last": time.time(),
+        "stop_requested": False,
     }
+
+    def _on_usr1(signum, frame):  # [repro patch]
+        print(f"Received signal {signum}: will checkpoint after the current optimizer step", flush=True)
+        train_globals["stop_requested"] = True
+    signal.signal(signal.SIGUSR1, _on_usr1)
 
     start_epoch = 0
     start_micro_step = 0
@@ -593,11 +677,19 @@ def train_model(model, tokenizer, dataset, args):
             )
         if os.path.isfile(sch_path):
             scheduler.load_state_dict(torch.load(sch_path, map_location="cpu"))
+        elif args.ff_scheduler_on_resume and isinstance(ckpt_state, dict) and int(ckpt_state.get("global_step", 0)) > 0:
+            # [repro patch] model-only checkpoint (e.g. chck_600M): fast-forward the LR schedule to global_step
+            for _ in range(int(ckpt_state["global_step"])):
+                scheduler.step()
+            print(f"No scheduler.pt in {ckpt_dir}; LR schedule fast-forwarded to step {ckpt_state['global_step']} "
+                  f"(lr adam/muon = {[round(pg['lr'], 8) for pg in optimizer.param_groups]})", flush=True)
         else:
             print(
                 f"WARNING: no scheduler.pt in {ckpt_dir}; "
                 "LR schedule restarts from step 0 (warmup)."
             )
+        if os.path.basename(os.path.normpath(ckpt_dir)).startswith("checkpoint-"):
+            train_globals["last_checkpoint_dir"] = ckpt_dir  # [repro patch] rotate old rolling ckpt
         if isinstance(ckpt_state, dict):
             train_globals["global_step"] = int(ckpt_state.get("global_step", 0))
             start_epoch = int(ckpt_state.get("epoch", 0))
